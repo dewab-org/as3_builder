@@ -107,6 +107,7 @@ the exact inverse of `netboxAs3.ts`:
 | TLS profile flags/ciphers/cipherGroup/authenticationMode | `tls_versions` (labels→ints), `ciphers`, `cipher_group`, `mtls` |
 | Endpoint_Policy `rules`/`strategy`/`label` | `policies.rules` (the complete AS3 object) + `description`, for 1:1 policies; MERGED multi-policies stay read-only — see limits |
 | iRule `iRule` (base64) | `policies.rules` as `{class: "iRule", iRule: "<tcl>"}`, decoded; legacy `rules.rules` records keep their shape |
+| Service `policyEndpoint {use}` + `iRules [...]` | `policies`: the complete attachment list, in evaluation order (plugin 0.9.0 R7 stores a written list in the order sent). The loaded order is the frame: iRules move within their own places to follow `iRules`, `policyEndpoint` takes the standard policy's place, and what no pointer names (a persistence iRule, the members of a merged policy) stays where it is. A change of order alone is a write when the plugin reports `policy_attachments`, a note otherwise |
 | TCP_Profile / HTTP_Profile | `protocol-profiles.options` (the complete AS3 object) |
 | Cipher_Rule `cipherSuites`/`namedGroups`/`signatureAlgorithms`/`label` | `cipher-rules.ciphers`/`dh_groups`/`signature_algorithms`/`description` |
 | Cipher_Group `label` | `cipher-groups.description` |

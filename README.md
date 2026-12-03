@@ -245,6 +245,18 @@ plugin 0.7.0).
   opens the dialog prefilled, auto-loads the app, and jumps to the object.
   Credentials never ride in URLs.
 
+- **Policy order** (plugin 0.9.0 R7) — a virtual server's policies arrive
+  in evaluation order and render in it: the rules of a merged endpoint
+  policy, and the `iRules` list. A load warns when NetBox has no order on
+  record for either (the policies then read by name). On push the complete
+  policy list is written in order — reordering `iRules` is a write of its
+  own, and a relink no longer moves or drops the policies the declaration
+  does not point at (a persistence iRule, the members of a merged policy).
+  The order of the policies behind a merged endpoint policy is set in
+  NetBox, on the virtual server's "Change order" page. Against a plugin
+  that does not report `policy_attachments`, a change of order alone is
+  noted rather than pushed.
+
 Write-back requires loading through this tool in the same session (the
 manifest is in-memory only). See `NETBOX-WRITEBACK-PLAN.md` for the design
 and current limits (snat pools, policies, cipher groups, protocol profiles,

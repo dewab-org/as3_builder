@@ -24,6 +24,10 @@ export const APPLICATION_LIST_QUERY = `query {
 // Adapted from f5_toolbox application_by_snow_sys_id.graphql (filter by id).
 // Plugin 0.9.0 shape (G1/G2): virtual servers carry a required cluster and a
 // single application FK; the applications M2M no longer exists.
+// `policies` arrives in evaluation order (R7): by the priority stored on the
+// attachment, then the attachments with none, by name. The renderer keeps the
+// list as it arrives. GraphQL does not expose the priorities themselves —
+// those come from REST, see attachPolicyOrder.
 export function applicationGraphQuery(appId: number | string): string {
   return `query {
   application_list(filters: { id: ${Number(appId)} }) {
@@ -100,6 +104,48 @@ export function isPersistencePolicy(p: Record<string, unknown>): boolean {
   if (p.is_persistence != null) return p.is_persistence === true;
   const rules = p.rules;
   return isPlainObject(rules) && rules.isPersistenceMethod === true;
+}
+
+// ---- policy order (plugin 0.9.0 R7) -----------------------------------------
+
+/** REST path listing an application's virtual servers with each one's
+ * `policy_attachments` — [{policy, priority}] in evaluation order. A plugin
+ * without R7 ignores the unknown field name and returns only the ids.
+ * Selected by application, not by id: the plugin's virtual-server filterset
+ * has no `id` filter, and NetBox ignores a filter it does not know. */
+export function policyAttachmentsPath(
+  appId: number | string,
+  limit: number,
+  offset = 0
+): string {
+  return `/api/plugins/netbox-load-balancer/virtual-servers/?application_id=${Number(appId)}&fields=id,policy_attachments&limit=${limit}&offset=${offset}`;
+}
+
+/** Copy each virtual server's REST `policy_attachments` onto the GraphQL
+ * application graph, in place. The key is the evidence that this NetBox
+ * stores policy order: a virtual server without it (older plugin, or the
+ * REST read failed) is left untouched, and both the renderer and the
+ * write-back then treat its order as not recorded anywhere. */
+export function attachPolicyOrder(app: Dict, restRows: Dict[]): Dict {
+  const byId = new Map<number, unknown>();
+  for (const row of restRows) {
+    if (Array.isArray(row.policy_attachments))
+      byId.set(Number(row.id), row.policy_attachments);
+  }
+  for (const vs of (app.virtual_servers as Dict[] | undefined) ?? []) {
+    const attachments = byId.get(Number(vs.id));
+    if (attachments !== undefined) vs.policy_attachments = attachments;
+  }
+  return app;
+}
+
+/** How many of a virtual server's attachments have no stored priority, or
+ * null when the graph does not say (no `policy_attachments`). */
+export function unorderedAttachmentCount(vs: Dict): number | null {
+  const attachments = vs.policy_attachments;
+  if (!Array.isArray(attachments)) return null;
+  return attachments.filter((a) => !isPlainObject(a) || a.priority == null)
+    .length;
 }
 
 // NetBox FQDN member fields → AS3 fqdn-discovery properties (plugin 0.8.0
@@ -398,8 +444,29 @@ class Renderer {
     return typeof source === "string" && source.trim() !== "" ? source : null;
   }
 
+  /** Policy order is behavior only where the declaration states one: the
+   * rules of a merged endpoint policy, and the iRules list. Say so when
+   * NetBox has no order on record for a virtual server that has either —
+   * those attachments read by name, which is nobody's decision. */
+  private warnUnorderedPolicies(vsKey: string, vs: Dict, policies: Dict[]): void {
+    const unordered = unorderedAttachmentCount(vs);
+    if (unordered === null || unordered === 0) return;
+    const standard = policies.filter((p) => p.policy_type === "standard").length;
+    const irules = policies.filter(
+      (p) => p.policy_type === "irule" && !isPersistencePolicy(p)
+    ).length;
+    const affected: string[] = [];
+    if (standard > 1) affected.push("the merged endpoint policy's rules");
+    if (irules > 1) affected.push("the iRules list");
+    if (affected.length === 0) return;
+    const msg = `Virtual server "${vsKey}": NetBox has no evaluation order on record for ${unordered} of its ${policies.length} policies, so they are read by name — ${affected.join(" and ")} may not be in the intended order. Set it on the virtual server's "Change order" page in NetBox.`;
+    // Same-named virtual servers in two clusters render under one key.
+    if (!this.warnings.includes(msg)) this.warn(msg);
+  }
+
   /** Returns the AS3 keys of the Persist profiles rendered for persistence
-   * iRule policies (R5) — the targets universal persistence points at. */
+   * iRule policies (R5) — the targets universal persistence points at.
+   * `policies` is in evaluation order and is rendered in that order. */
   renderPolicies(vsKey: string, service: Dict, policies: Dict[]): string[] {
     const standard = policies.filter((p) => p.policy_type === "standard");
     const irules = policies.filter((p) => p.policy_type === "irule");
@@ -424,7 +491,9 @@ class Renderer {
       }
     } else if (standard.length > 1) {
       // BIG-IP rejects several forwarding policies on one virtual server, so
-      // f5_toolbox merges same-virtual standard policies into one.
+      // f5_toolbox merges same-virtual standard policies into one. The rules
+      // are concatenated in the order the policies arrive — evaluation order
+      // (R7) — and a first-match policy takes the first rule that matches.
       const merged: unknown[] = [];
       const strategies = new Set<string>();
       for (const p of standard) {
@@ -574,11 +643,9 @@ class Renderer {
       };
     }
 
-    const persistKeys = this.renderPolicies(
-      vsKey,
-      service,
-      (vs.policies as Dict[] | undefined) ?? []
-    );
+    const policies = (vs.policies as Dict[] | undefined) ?? [];
+    this.warnUnorderedPolicies(vsKey, vs, policies);
+    const persistKeys = this.renderPolicies(vsKey, service, policies);
 
     // universal persistence is reached through a Persist profile pointer
     // (R5); other methods are AS3 builtin names and pass through.

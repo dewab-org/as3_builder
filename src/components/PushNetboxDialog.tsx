@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { parse } from "jsonc-parser";
 import {
-  applicationGraphQuery,
   buildManifest,
   computeUpdates,
   findApplicationKey,
@@ -15,7 +14,7 @@ import {
 } from "../engine";
 import {
   ensureIpAddress,
-  netboxGraphql,
+  fetchApplicationGraph,
   netboxRest,
   netboxSession,
 } from "../netboxSession";
@@ -379,6 +378,8 @@ export default function PushNetboxDialog({
       // Required single-application FK since plugin 0.9.0 (G2); the required
       // cluster is already in create.fields (stamped by computeUpdates).
       body.application = appId;
+      // Stored in the order sent (R7): endpoint policy, iRules as listed,
+      // then the persistence iRule.
       if (create.policyKeys && create.policyKeys.length > 0)
         body.policies = await resolveLinks("policies", create.policyKeys);
       if (create.protocolProfileKeys && create.protocolProfileKeys.length > 0)
@@ -529,9 +530,12 @@ export default function PushNetboxDialog({
           // were never part of this declaration.
           const endpoint =
             op.field === "policies" ? "policies" : "protocol-profiles";
+          // A policies list is the complete attachment list in evaluation
+          // order, and NetBox stores it in the order sent (R7): resolve in
+          // place, never regroup.
           const ids: number[] = [];
           for (const key of op.targetKeys) {
-            const known = keyToId.get(key);
+            const known = keyToId.get(key) ?? op.knownIds?.[key];
             if (known !== undefined) {
               ids.push(known);
               continue;
@@ -720,10 +724,7 @@ export default function PushNetboxDialog({
       // round-tripped truth and modified-highlighting clears.
       try {
         setBusy("Reloading from NetBox…");
-        const data = await netboxGraphql<{
-          application_list: Record<string, unknown>[];
-        }>(applicationGraphQuery(manifest.appId));
-        const app = data.application_list[0];
+        const app = await fetchApplicationGraph(manifest.appId);
         if (app) {
           const { declaration } = renderNetboxApp(app);
           const fresh = buildManifest(app, declaration);

@@ -6,7 +6,12 @@
 // Connect dialog. The token, the Authorization header built from it and the
 // password live in memory only: after a reload the user connects again.
 
-import type { AppManifest } from "./engine";
+import {
+  applicationGraphQuery,
+  attachPolicyOrder,
+  policyAttachmentsPath,
+  type AppManifest,
+} from "./engine";
 
 export interface AppEntry {
   id: string;
@@ -178,6 +183,49 @@ export async function netboxRest<T>(
     throw new Error(detail || `HTTP ${res.status}`);
   }
   return body as T;
+}
+
+/**
+ * One application's graph, as the renderer and the manifest take it: the
+ * GraphQL graph, plus each virtual server's `policy_attachments` from REST
+ * (plugin 0.9.0 R7) — the stored priorities, which GraphQL does not expose.
+ * Returns undefined when NetBox has no such application.
+ *
+ * The REST read is best effort. On a plugin without R7, or when it fails,
+ * the graph simply carries no attachments: the policies still arrive in the
+ * order NetBox reads them, and the write-back then declines to push a change
+ * of order alone, saying why.
+ */
+export async function fetchApplicationGraph(
+  appId: number | string
+): Promise<Record<string, unknown> | undefined> {
+  const data = await netboxGraphql<{
+    application_list: Record<string, unknown>[];
+  }>(applicationGraphQuery(appId));
+  const app = data.application_list[0];
+  if (!app) return undefined;
+  const expected = Array.isArray(app.virtual_servers)
+    ? app.virtual_servers.length
+    : 0;
+  if (expected === 0) return app;
+  try {
+    const rows: Record<string, unknown>[] = [];
+    const pageSize = Math.min(expected, 500);
+    for (let offset = 0; offset < expected; offset += pageSize) {
+      const page = await netboxRest<{
+        count: number;
+        results: Record<string, unknown>[];
+      }>(policyAttachmentsPath(appId, pageSize, offset));
+      // More rows than the application has virtual servers: the filter was
+      // not applied, so these are not this application's rows.
+      if (page.count > expected || page.results.length === 0) break;
+      rows.push(...page.results);
+    }
+    attachPolicyOrder(app, rows);
+  } catch {
+    /* no attachments: order is treated as not stored (see above) */
+  }
+  return app;
 }
 
 // IPAM get-or-create: pool member nodes and VIPs are ipam.IPAddress FKs.
