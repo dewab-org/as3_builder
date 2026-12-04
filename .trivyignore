@@ -1,0 +1,10 @@
+# Accepted findings for `trivy config` on the Helm chart (chart/). Both are
+# deliberate properties of how this image is published, not oversights.
+
+# The chart tracks the single tag CI publishes from main (`latest`), with
+# imagePullPolicy Always; pin a digest per release with --set image.tag.
+KSV-0013
+
+# The image is published to this project's own GHCR repository, which is not
+# on trivy's built-in list of trusted registries.
+KSV-0125

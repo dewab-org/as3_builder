@@ -47,7 +47,9 @@ The trivy steps gate on CRITICAL/HIGH with a fix available, and are skipped
 (with a note) when trivy isn't installed. Image scanning needs a full `docker
 build`, so it stays out of the commit path: run `npm run scan:image` for it, or
 set `AS3B_SCAN_IMAGE=1` to have the hook do it too. `npm run scan` runs the two
-fast scans by hand.
+fast scans by hand. `trivy config` reads the whole tree, the Helm chart
+included; `.trivyignore` lists the two chart findings accepted on purpose (the
+`latest` tag and the GHCR registry), each with its reason.
 
 The ephemeral NetBox container's `admin`/`admin` is allowlisted in the secret
 scan, as are documentation placeholders; test fixtures and generated schema
