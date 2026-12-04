@@ -8,3 +8,12 @@ KSV-0013
 # The image is published to this project's own GHCR repository, which is not
 # on trivy's built-in list of trusted registries.
 KSV-0125
+
+# Temporary, image scan: Debian fixed these two openssl QUIC denial-of-service
+# CVEs in libssl3t64 3.5.10-1~deb13u1 on 2026-12-04, before distroless rebuilt
+# nodejs22-debian13 with it, so no clean base existed. Node in the image links
+# its own bundled OpenSSL, not this library, and the server does not use QUIC.
+# Remove both lines at the next base digest bump; they stop applying on the
+# date given either way.
+CVE-2026-107494 exp:2027-01-04
+CVE-2026-124709 exp:2027-01-04
