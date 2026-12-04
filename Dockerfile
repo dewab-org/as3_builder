@@ -28,7 +28,7 @@ RUN npm run build && npm run build:server && npm run precompress
 # glibc u13, which trivy flags with 1 CRITICAL and 5 HIGH that have fixes
 # upstream but no rebuilt base image. Trixie carries none of them — its only
 # findings are unfixed MEDIUMs shared by every glibc.
-FROM gcr.io/distroless/nodejs22-debian13:nonroot@sha256:939d6f1671529d230f50b563578e9b5d206af58f038b10ebd7e1233023d4e167
+FROM gcr.io/distroless/nodejs22-debian13:nonroot@sha256:c73ddeb03e1dc2d579aa111c83d6699c6b8b487e35c0c631d4a3a20229fc25ee
 
 WORKDIR /app
 ENV NODE_ENV=production \
@@ -41,7 +41,10 @@ ENV NODE_ENV=production \
 COPY --from=build --chown=nonroot:nonroot /build/dist ./dist
 COPY --from=build --chown=nonroot:nonroot /build/dist-server ./dist-server
 
-USER nonroot
+# 65532 is the distroless "nonroot" user; numeric so runtimes that resolve
+# uids without the image's /etc/passwd (Kubernetes runAsNonRoot checks,
+# hadolint DL3066) can verify it.
+USER 65532:65532
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \

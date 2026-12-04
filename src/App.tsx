@@ -8,11 +8,33 @@ import {
   useState,
 } from "react";
 import type { editor } from "monaco-editor";
-import { findNodeAtLocation, getLocation, parse, parseTree } from "jsonc-parser";
-import Toolbar from "./components/Toolbar";
+import {
+  findNodeAtLocation,
+  getLocation,
+  parse,
+  parseTree,
+  type ParseError,
+} from "jsonc-parser";
+import SettingsDialog from "./components/SettingsDialog";
+import {
+  loadSettings,
+  saveSettings,
+  storageGet,
+  storageSet,
+  type ViewMode,
+} from "./settings";
+import {
+  applyTheme,
+  monacoThemeName,
+  type ColorMode,
+  type PaletteId,
+} from "./themes";
+import Toolbar, { type ToolbarLabelMode } from "./components/Toolbar";
 import BigipDialog from "./components/BigipDialog";
 import BigipLoadDialog from "./components/BigipLoadDialog";
 import AboutDialog from "./components/AboutDialog";
+import BigipConnectDialog from "./components/BigipConnectDialog";
+import NetboxConnectDialog from "./components/NetboxConnectDialog";
 import NetboxDialog from "./components/NetboxDialog";
 import PushNetboxDialog from "./components/PushNetboxDialog";
 // Monaco is ~4MB of the bundle and the simplified view is the default, so the
@@ -33,11 +55,23 @@ import {
 } from "./schemas";
 import { getTemplate } from "./templates";
 import { useDocument } from "./hooks/useDocument";
-import { netboxSession } from "./netboxSession";
+import {
+  netboxSession,
+  netboxSessionRestored,
+  onNetboxConnectionChange,
+} from "./netboxSession";
 import { loadAppConfig } from "./appConfig";
-import { DEFAULT_POLICY, type SupportPolicy } from "./engine/supportPolicy";
+import {
+  DEFAULT_POLICY,
+  type SupportPolicy,
+  type UnsupportedRule,
+} from "./engine/supportPolicy";
 import HoverCard, { type HoverAnchor } from "./components/HoverCard";
-import { applyBigipDefaults } from "./components/bigipSession";
+import {
+  applyBigipDefaults,
+  onBigipConnectionChange,
+  remembered as bigipRemembered,
+} from "./components/bigipSession";
 import { useValidation } from "./hooks/useValidation";
 import {
   applicationMemberClasses,
@@ -52,13 +86,21 @@ import {
   getContext,
   isPlainObject,
   loadAs3Documentation,
+  pathKey,
   loadBigipCatalog,
+  referencePathsTo,
+  renameInManifest,
+  renameMember,
   resolveDrop,
   resolveSchemaForPath,
+  auditUnsupported,
   relatedPaths,
+  ruleReason,
   searchMatches,
   stubValue,
   summarizeEntry,
+  unsupportedClassOf,
+  unsupportedOf,
   xrefCandidatesAt,
   type BigipCatalog,
   type DocumentationIndex,
@@ -101,15 +143,10 @@ function parseDeepLink(): DeepLink | null {
   };
 }
 
-type Theme = "light" | "dark";
+type Theme = ColorMode;
 
-function initialTheme(): Theme {
-  const stored = localStorage.getItem("as3b-theme");
-  if (stored === "light" || stored === "dark") return stored;
-  return window.matchMedia?.("(prefers-color-scheme: dark)").matches
-    ? "dark"
-    : "light";
-}
+// Read once at startup; the effect below writes every change back.
+const STARTUP_SETTINGS = loadSettings();
 
 function monacoRangeFor(
   model: editor.ITextModel,
@@ -127,26 +164,51 @@ function monacoRangeFor(
 }
 
 export default function App() {
-  const [schemaId, setSchemaId] = useState(DEFAULT_SCHEMA_ID);
+  const [schemaId, setSchemaId] = useState(
+    STARTUP_SETTINGS.schemaId ?? DEFAULT_SCHEMA_ID
+  );
   const [cursorOffset, setCursorOffset] = useState(0);
   const [baselineText, setBaselineText] = useState(INITIAL_TEXT);
   const [showBigipDialog, setShowBigipDialog] = useState(false);
+  const [showBigipConnectDialog, setShowBigipConnectDialog] = useState(false);
+  // No credential survives a reload, so both start Not connected; the
+  // Connect dialogs come back prefilled with the non-secret details.
+  const [bigipConnected, setBigipConnected] = useState(
+    () => bigipRemembered.connected
+  );
+  const [netboxConnected, setNetboxConnected] = useState(
+    () => !!netboxSession.apps
+  );
+  const [showConnectDialog, setShowConnectDialog] = useState(false);
+  /** What to open once Connect succeeds, when Load/Push needed it first. */
+  const [afterConnect, setAfterConnect] = useState<"load" | "push" | null>(
+    null
+  );
+
+  // The buttons follow the sessions: a lost token or a changed BIG-IP device
+  // turns them back to Not connected.
+  useEffect(() => onNetboxConnectionChange(setNetboxConnected), []);
+  useEffect(() => onBigipConnectionChange(setBigipConnected), []);
+
   const [showNetboxDialog, setShowNetboxDialog] = useState(false);
   const [showBigipLoadDialog, setShowBigipLoadDialog] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
   const deepLinkRef = useRef<DeepLink | null>(null);
 
-  // Deep link: prefill the NetBox connection and open the Load dialog.
+  // Deep link: prefill the NetBox connection and open the Connect dialog;
+  // its onConnected continues into the Load dialog for the linked app.
   useEffect(() => {
     const link = parseDeepLink();
     if (!link) return;
     deepLinkRef.current = link;
     netboxSession.url = link.netbox;
-    setShowNetboxDialog(true);
+    setShowConnectDialog(true);
   }, []);
   const [showPushDialog, setShowPushDialog] = useState(false);
-  const [theme, setTheme] = useState<Theme>(initialTheme);
-  const [viewMode, setViewMode] = useState<"json" | "simple">("simple");
+  const [theme, setTheme] = useState<Theme>(STARTUP_SETTINGS.mode);
+  const [palette, setPalette] = useState<PaletteId>(STARTUP_SETTINGS.palette);
+  const [viewMode, setViewMode] = useState<ViewMode>(STARTUP_SETTINGS.viewMode);
   // Sticky: once the editor has been loaded, keep it mounted so toggling back
   // does not throw away its undo stack, folds and scroll position.
   const [jsonEverOpened, setJsonEverOpened] = useState(viewMode === "json");
@@ -158,7 +220,7 @@ export default function App() {
     () => {
       try {
         const stored = JSON.parse(
-          localStorage.getItem("as3b-url-schemas") ?? "[]"
+          storageGet("as3b-url-schemas") ?? "[]"
         ) as string[];
         return stored.map((u) => ({ id: urlSchemaId(u), label: urlSchemaLabel(u) }));
       } catch {
@@ -185,10 +247,16 @@ export default function App() {
     null
   );
 
+  useEffect(() => applyTheme(palette, theme), [palette, theme]);
+
+  const [labelMode, setLabelMode] = useState<ToolbarLabelMode>(
+    STARTUP_SETTINGS.labelMode
+  );
+
+  // Every preference persists across sessions in one record.
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem("as3b-theme", theme);
-  }, [theme]);
+    saveSettings({ palette, mode: theme, labelMode, schemaId, viewMode });
+  }, [palette, theme, labelMode, schemaId, viewMode]);
 
   const docState = useDocument(INITIAL_TEXT);
   const {
@@ -240,7 +308,10 @@ export default function App() {
         if (!cancelled) setSchemaEntry(entry);
       })
       .catch(() => {
-        if (!cancelled) flashToast(`Failed to load schema ${schemaId}`);
+        if (cancelled) return;
+        flashToast(`Failed to load schema ${schemaId}`);
+        // e.g. a remembered URL schema that is gone: don't keep retrying it.
+        if (schemaId !== DEFAULT_SCHEMA_ID) setSchemaId(DEFAULT_SCHEMA_ID);
       });
     return () => {
       cancelled = true;
@@ -274,16 +345,74 @@ export default function App() {
           "NetBox deep link ignored: NetBox support is disabled by this deployment's configuration."
         );
         deepLinkRef.current = null;
+        setShowConnectDialog(false);
         setShowNetboxDialog(false);
       }
-      if (config.netbox.url) netboxSession.url = config.netbox.url;
-      netboxSession.username ||= config.netbox.username;
-      netboxSession.password ||= config.netbox.password;
-      netboxSession.token ||= config.netbox.token;
-      netboxSession.validateCert = config.netbox.validateCert;
+      // Connection details restored from this tab win over the server
+      // defaults. The server's credentials belong to the server's URL, so
+      // they fill in only when that is the URL in use.
+      if (!netboxSessionRestored) {
+        if (config.netbox.url) netboxSession.url = config.netbox.url;
+        netboxSession.validateCert = config.netbox.validateCert;
+      }
+      const sameNetbox =
+        !config.netbox.url ||
+        netboxSession.url.trim().replace(/\/+$/, "") ===
+          config.netbox.url.trim().replace(/\/+$/, "");
+      if (sameNetbox) {
+        netboxSession.username ||= config.netbox.username;
+        netboxSession.password ||= config.netbox.password;
+        netboxSession.token ||= config.netbox.token;
+      }
       applyBigipDefaults(config.bigip);
     });
   }, []);
+
+  // Unsupported-item plumbing (SUPPORT-POLICY-PLAN.md §5). The audit feeds
+  // the issues bar and the BIG-IP dialog; the hard set locks editing inside
+  // matching objects; the value callback drives badges in both panes.
+  const policyAudit = useMemo(
+    () => auditUnsupported(policy, lastGoodDoc),
+    [policy, lastGoodDoc]
+  );
+  const hardLockedKeys = useMemo(
+    () =>
+      new Set(
+        policyAudit
+          .filter((a) => a.rule.mode === "hard")
+          .map((a) => pathKey(a.path))
+      ),
+    [policyAudit]
+  );
+  const reviewCount = useMemo(
+    () => policyAudit.filter((a) => a.rule.mode === "review").length,
+    [policyAudit]
+  );
+  const unsupportedForValue = useCallback(
+    (value: Record<string, unknown>) => unsupportedOf(policy, value),
+    [policy]
+  );
+
+  // Soft-blacklisted classes ask once before an add/change goes through.
+  const [pendingUnsupported, setPendingUnsupported] = useState<{
+    className: string;
+    rule: UnsupportedRule;
+    proceed: () => void;
+  } | null>(null);
+  const guardClassAdd = useCallback(
+    (className: string, proceed: () => void) => {
+      const { rule } = unsupportedClassOf(policy, className);
+      if (rule?.mode === "hard") {
+        // Hard classes are filtered out of every picker; this is the net for
+        // drops and stale UI.
+        flashToast(`${className} is not supported here: ${ruleReason(rule)}`);
+        return;
+      }
+      if (rule) setPendingUnsupported({ className, rule, proceed });
+      else proceed();
+    },
+    [policy, flashToast]
+  );
 
   // Find-in-document: one query, both panes. Matches include their ancestors
   // so the route to a hit stays visible while everything else dims.
@@ -311,7 +440,11 @@ export default function App() {
       changeSet.creates.length +
       changeSet.deletes.length;
     return { writes, notes: changeSet.notes.length };
-  }, [lastGoodDoc, policy.netbox]);
+    // baselineText: the manifest is session state, not React state. A push
+    // replaces it and reloads the document, and the reloaded text is usually
+    // the text just pushed — only the baseline changes, so count again on it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastGoodDoc, policy.netbox, baselineText]);
 
   // Both ends of the reference under the cursor: what it points at, and what
   // points at it. The tree and the simplified view highlight the same set.
@@ -504,12 +637,11 @@ export default function App() {
   // user sees where input is expected.
   const navigateToPath = useCallback(
     (path: JsonPath, opts?: { flash?: boolean; flashChildren?: string[] }) => {
-      const ed = editorRef.current;
-      const model = ed?.getModel();
-      if (!ed || !model) return;
-      const tree = parseTree(model.getValue(), [], {
-        allowTrailingComma: true,
-      });
+      // The offset comes from the TEXT, not from Monaco: since the editor
+      // loads lazily it may not exist at all, and selection drives the whole
+      // context panel — bailing here left Add Property stuck on the root's
+      // two properties whenever the JSON view had never been opened.
+      const tree = parseTree(text, [], { allowTrailingComma: true });
       if (!tree) return;
       const node = path.length === 0 ? tree : findNodeAtLocation(tree, path);
       if (!node) return;
@@ -517,11 +649,16 @@ export default function App() {
         node.type === "object" || node.type === "array" || node.type === "string"
           ? node.offset + 1
           : node.offset;
+      setCursorOffset(inside);
+
+      // Monaco, when it is mounted and current: cursor, reveal, flash.
+      const ed = editorRef.current;
+      const model = ed?.getModel();
+      if (!ed || !model || model.getValue() !== text) return;
       const pos = model.getPositionAt(inside);
       ed.setPosition(pos);
       ed.revealPositionInCenterIfOutsideViewport(pos);
       ed.focus();
-      setCursorOffset(inside);
       // Highlight where input is expected: specific child property values
       // (flashChildren) or the whole navigated value (flash).
       const flashNodes =
@@ -542,7 +679,7 @@ export default function App() {
         setTimeout(() => deco.clear(), 2500);
       }
     },
-    []
+    [text]
   );
 
   // When the offset sits inside a VALUE whose schema offers a closed set of
@@ -579,11 +716,32 @@ export default function App() {
     [root, registry]
   );
 
+  // Delete a node, clearing every reference to it inside its application
+  // (only application members are referenced by name), as one undo step.
+  // With broken JSON there is no reliable structure to scan, so it falls
+  // back to a plain delete.
+  const deleteWithReferences = useCallback(
+    (path: JsonPath) => {
+      const errors: ParseError[] = [];
+      const current = parse(text, errors, { allowTrailingComma: true });
+      const refs =
+        errors.length === 0 && isPlainObject(current)
+          ? referencePathsTo(current, path as (string | number)[])
+          : [];
+      applyEditMany([
+        ...refs.map((p): [JsonPath, unknown] => [p as JsonPath, undefined]),
+        [path, undefined],
+      ]);
+    },
+    [text, applyEditMany]
+  );
+
   const handleEdit = useCallback(
     (path: JsonPath, value: unknown) => {
-      applyEdit(path, value);
+      if (value === undefined) deleteWithReferences(path);
+      else applyEdit(path, value);
     },
-    [applyEdit]
+    [applyEdit, deleteWithReferences]
   );
 
   const submitSchemaUrl = useCallback(async () => {
@@ -597,7 +755,7 @@ export default function App() {
       setUrlSchemas((prev) => {
         if (prev.some((s) => s.id === id)) return prev;
         const next = [...prev, { id, label: urlSchemaLabel(url) }];
-        localStorage.setItem(
+        storageSet(
           "as3b-url-schemas",
           JSON.stringify(next.map((s) => s.id.slice(4)))
         );
@@ -777,23 +935,30 @@ export default function App() {
         flashToast(res.reason);
         return;
       }
-      const targetPath = [...res.parentPath, res.key];
-      const next = applyEdit(targetPath, res.value);
-      const requiredChildren = isPlainObject(res.value)
-        ? Object.keys(res.value).filter((k) => k !== "class")
-        : [];
-      navigateWhenReady(targetPath, next, {
-        flashChildren: requiredChildren.length > 0 ? requiredChildren : undefined,
-        flash: requiredChildren.length === 0,
-      });
+      const insert = () => {
+        const targetPath = [...res.parentPath, res.key];
+        const next = applyEdit(targetPath, res.value);
+        const requiredChildren = isPlainObject(res.value)
+          ? Object.keys(res.value).filter((k) => k !== "class")
+          : [];
+        navigateWhenReady(targetPath, next, {
+          flashChildren:
+            requiredChildren.length > 0 ? requiredChildren : undefined,
+          flash: requiredChildren.length === 0,
+        });
+      };
+      if (payload.isClassObject && payload.className)
+        guardClassAdd(payload.className, insert);
+      else insert();
     },
-    [root, registry, text, applyEdit, navigateWhenReady, flashToast]
+    [root, registry, text, applyEdit, navigateWhenReady, flashToast, guardClassAdd]
   );
 
   const handleClassChange = useCallback(
     (path: JsonPath, className: string) => {
       const info = registry.get(className);
       if (!info) return;
+      guardClassAdd(className, () => {
       const stub = stubValue(root, info.schema);
       const existing = getAtPath(lastGoodDoc, path);
       const edits: [JsonPath, unknown][] = [[[...path, "class"], className]];
@@ -811,8 +976,9 @@ export default function App() {
         flashChildren: added.length > 0 ? added : undefined,
         flash: added.length === 0,
       });
+      });
     },
-    [root, registry, lastGoodDoc, applyEditMany, navigateWhenReady]
+    [root, registry, lastGoodDoc, applyEditMany, navigateWhenReady, guardClassAdd]
   );
 
   // The JSON path deletable from a given line: the property whose key starts
@@ -835,18 +1001,40 @@ export default function App() {
 
   const handleDeleteRow = useCallback(
     (path: unknown) => {
-      applyEdit(path as JsonPath, undefined);
+      deleteWithReferences(path as JsonPath);
     },
-    [applyEdit]
+    [deleteWithReferences]
   );
 
   const handleDeleteNode = useCallback(
     (path: JsonPath) => {
       if (path.length === 0) return;
-      applyEdit(path, undefined);
+      deleteWithReferences(path);
       navigateToPath(path.slice(0, -1));
     },
-    [applyEdit, navigateToPath]
+    [deleteWithReferences, navigateToPath]
+  );
+
+  // Rename an application (or one of its members) and rewrite references.
+  // With NetBox provenance the manifest follows along, so the rename pushes
+  // as a NetBox name change instead of a delete + create.
+  const handleRenameNode = useCallback(
+    (path: JsonPath, newName: string): string | null => {
+      if (!isPlainObject(lastGoodDoc)) return "Fix JSON errors before renaming.";
+      const decl = lastGoodDoc as Record<string, unknown>;
+      const res = renameMember(decl, path as (string | number)[], newName);
+      if ("error" in res) return res.error;
+      const oldKey = String(path[path.length - 1]);
+      const manifest = netboxSession.manifests.get(String(decl.id ?? ""));
+      if (manifest) renameInManifest(manifest, oldKey, newName);
+      const newText = JSON.stringify(res.declaration, null, 2) + "\n";
+      replaceText(newText);
+      navigateWhenReady([...path.slice(0, -1), newName], newText, {
+        flash: true,
+      });
+      return null;
+    },
+    [lastGoodDoc, replaceText, navigateWhenReady]
   );
 
   // Double-click insertion: add the property (or new class object) into the
@@ -854,8 +1042,10 @@ export default function App() {
   const handleAddChip = useCallback(
     (payload: ChipPayload) => {
       if (payload.isClassObject && payload.className) {
-        const info = registry.get(payload.className);
+        const className = payload.className;
+        const info = registry.get(className);
         if (!info) return;
+        guardClassAdd(className, () => {
         const appNode = lastGoodDoc
           ? (payload.sourcePath.reduce<unknown>(
               (acc, seg) =>
@@ -866,10 +1056,10 @@ export default function App() {
             ) as Record<string, unknown> | undefined)
           : undefined;
         let n = 1;
-        let name = `new${payload.className.replace(/^Service_/, "Service")}${n}`;
+        let name = `new${className.replace(/^Service_/, "Service")}${n}`;
         while (appNode && name in appNode) {
           n += 1;
-          name = `new${payload.className.replace(/^Service_/, "Service")}${n}`;
+          name = `new${className.replace(/^Service_/, "Service")}${n}`;
         }
         const stub = stubValue(root, info.schema);
         const next = applyEdit([...payload.sourcePath, name], stub);
@@ -880,6 +1070,7 @@ export default function App() {
           flashChildren:
             requiredChildren.length > 0 ? requiredChildren : undefined,
           flash: requiredChildren.length === 0,
+        });
         });
         return;
       }
@@ -897,36 +1088,73 @@ export default function App() {
       lastGoodDoc,
       applyEdit,
       navigateWhenReady,
+      guardClassAdd,
     ]
   );
 
   return (
     <div className="app">
       <Toolbar
-        schemaId={schemaId}
-        onSchemaChange={setSchemaId}
-        urlSchemas={urlSchemas}
-        onAddSchemaUrl={() => setSchemaUrlDialog({ url: "", busy: false })}
+        schemaLabel={schemaEntry.label}
+        onOpenSettings={() => setShowSettings(true)}
         onLoadText={guardedLoad}
         currentText={text}
         onValidateOnBigip={() => setShowBigipDialog(true)}
         netboxEnabled={policy.netbox}
-        onLoadFromNetbox={() => setShowNetboxDialog(true)}
+        onConnectNetbox={() => setShowConnectDialog(true)}
+        netboxConnected={netboxConnected}
+        onConnectBigip={() => setShowBigipConnectDialog(true)}
+        bigipConnected={bigipConnected}
+        onLoadFromNetbox={() => {
+          // Not connected: connect first, then carry on to Load.
+          if (!netboxConnected) {
+            setAfterConnect("load");
+            setShowConnectDialog(true);
+          } else setShowNetboxDialog(true);
+        }}
         onLoadFromBigip={() => setShowBigipLoadDialog(true)}
-        onPushToNetbox={() => setShowPushDialog(true)}
+        onPushToNetbox={() => {
+          if (!netboxConnected) {
+            setAfterConnect("push");
+            setShowConnectDialog(true);
+          } else setShowPushDialog(true);
+        }}
         pushPreview={pushPreview}
         theme={theme}
         onAbout={() => setShowAbout(true)}
         onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
+        labelMode={labelMode}
         onUndo={undo}
         onRedo={redo}
         canUndo={canUndo}
         canRedo={canRedo}
       />
+      {showSettings && (
+        <SettingsDialog
+          schemaId={schemaId}
+          onSchemaChange={setSchemaId}
+          urlSchemas={urlSchemas}
+          onAddSchemaUrl={() => {
+            setShowSettings(false);
+            setSchemaUrlDialog({ url: "", busy: false });
+          }}
+          labelMode={labelMode}
+          onLabelModeChange={setLabelMode}
+          palette={palette}
+          onPaletteChange={setPalette}
+          mode={theme}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
       {showBigipDialog && (
         <BigipDialog
           declarationText={text}
           applyEnabled={policy.bigipApply}
+          unsupportedItems={policyAudit.map((a) => ({
+            label: a.path.join(" › "),
+            mode: a.rule.mode,
+            reason: ruleReason(a.rule),
+          }))}
           onClose={() => setShowBigipDialog(false)}
         />
       )}
@@ -985,9 +1213,40 @@ export default function App() {
           onClose={() => setShowBigipLoadDialog(false)}
         />
       )}
+      {showBigipConnectDialog && (
+        <BigipConnectDialog
+          onConnected={() => {
+            setBigipConnected(true);
+            setShowBigipConnectDialog(false);
+          }}
+          onClose={() => setShowBigipConnectDialog(false)}
+        />
+      )}
+      {policy.netbox && showConnectDialog && (
+        <NetboxConnectDialog
+          configWarnings={configWarnings}
+          onConnected={() => {
+            setNetboxConnected(true);
+            setShowConnectDialog(false);
+            // Continue to whatever needed the connection: a deep link's
+            // application, or the Load/Push the user clicked.
+            if (deepLinkRef.current?.appId || afterConnect === "load")
+              setShowNetboxDialog(true);
+            else if (afterConnect === "push") setShowPushDialog(true);
+            setAfterConnect(null);
+          }}
+          onClose={() => {
+            setShowConnectDialog(false);
+            setAfterConnect(null);
+          }}
+        />
+      )}
       {policy.netbox && showNetboxDialog && (
         <NetboxDialog
-          configWarnings={configWarnings}
+          onConnect={() => {
+            setShowNetboxDialog(false);
+            setShowConnectDialog(true);
+          }}
           autoLoadAppId={deepLinkRef.current?.appId}
           onLoad={(newText) => {
             guardedLoad(newText, "the NetBox render", () => {
@@ -1054,6 +1313,7 @@ export default function App() {
             searchQuery={searchQuery}
             onSearchQuery={setSearchQuery}
             searchKeys={searchKeys}
+            unsupportedForValue={unsupportedForValue}
           />
         </div>
         <div className="pane-editor">
@@ -1082,9 +1342,12 @@ export default function App() {
               onEditValue={handleEdit}
               onEditMany={applyEditMany}
               onAppendObjectItem={handleAppendObjectItem}
+              onRenameNode={handleRenameNode}
               onHoverPath={setHover}
               relatedKeys={relatedKeys}
               searchKeys={searchKeys}
+              unsupportedForValue={unsupportedForValue}
+              lockedKeys={hardLockedKeys}
             />
           )}
           {/* Mounted only once the JSON view has been opened, so a session
@@ -1102,7 +1365,7 @@ export default function App() {
             onTextChange={setText}
             schema={schemaEntry.schema}
             schemaId={schemaEntry.id}
-            theme={theme}
+            monacoTheme={monacoThemeName(palette, theme)}
             onEditorMount={(ed) => {
               editorRef.current = ed;
             }}
@@ -1126,15 +1389,56 @@ export default function App() {
             memberClasses={memberClasses}
             schemaRoot={root}
             documentation={documentation}
+            policy={policy}
             onEdit={handleEdit}
             onNavigate={(path) => navigateToPath(path)}
             onAddChip={handleAddChip}
             onDeleteNode={handleDeleteNode}
             onClassChange={handleClassChange}
+            onRenameNode={handleRenameNode}
           />
         </div>
       </div>
       {showAbout && <AboutDialog onClose={() => setShowAbout(false)} />}
+      {pendingUnsupported && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setPendingUnsupported(null)}
+        >
+          <div
+            className="modal modal-narrow"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2>
+              {pendingUnsupported.rule.mode === "review"
+                ? "Add an item that requires review?"
+                : "Add an unsupported item?"}
+            </h2>
+            <p className="ctx-hint">
+              <strong>{pendingUnsupported.className}</strong>{" "}
+              {pendingUnsupported.rule.mode === "review"
+                ? "requires a review before use here"
+                : "is marked unsupported here"}
+              : {ruleReason(pendingUnsupported.rule)}
+            </p>
+            <div className="modal-actions">
+              <button autoFocus onClick={() => setPendingUnsupported(null)}>
+                Cancel
+              </button>
+              <button
+                className="danger"
+                onClick={() => {
+                  const pending = pendingUnsupported;
+                  setPendingUnsupported(null);
+                  pending.proceed();
+                }}
+              >
+                Add anyway
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {pendingLoad && (
         <div className="modal-backdrop" onClick={() => setPendingLoad(null)}>
           <div
@@ -1185,8 +1489,23 @@ export default function App() {
       )}
 
       <div className="errorbar-wrap">
-        {showIssues && issues.length > 0 && (
+        {showIssues && (issues.length > 0 || policyAudit.length > 0) && (
           <div className="issue-list">
+            {policyAudit.map(({ path, rule }) => (
+              <div
+                key={`policy-${path.join("/")}`}
+                className={`issue-row issue-policy${rule.mode === "review" ? " review" : ""}`}
+                onClick={() => navigateToPath(path)}
+              >
+                <span className="issue-path">/{path.join("/")}</span>
+                <span>
+                  {rule.mode === "review"
+                    ? "requires review"
+                    : `unsupported (${rule.mode})`}
+                  : {ruleReason(rule)}
+                </span>
+              </div>
+            ))}
             {issues.map((issue, i) => (
               <div
                 key={`${issue.instancePath}-${i}`}
@@ -1216,7 +1535,7 @@ export default function App() {
             <span className="statusbar-issues warn">syntax error — fix JSON</span>
           ) : !validatorReady ? (
             <span className="statusbar-hint">validating…</span>
-          ) : issues.length === 0 ? (
+          ) : issues.length === 0 && policyAudit.length === 0 ? (
             <span className="ok">✓ schema valid</span>
           ) : (
             <button
@@ -1224,7 +1543,13 @@ export default function App() {
               onClick={() => setShowIssues(!showIssues)}
               title="Click to show/hide the error list"
             >
-              ✗ {issues.length} schema error{issues.length === 1 ? "" : "s"}
+              {issues.length > 0
+                ? `✗ ${issues.length} schema error${issues.length === 1 ? "" : "s"}`
+                : "✓ schema valid"}
+              {policyAudit.length > reviewCount &&
+                ` · ⚠ ${policyAudit.length - reviewCount} unsupported`}
+              {reviewCount > 0 &&
+                ` · ⚠ ${reviewCount} require${reviewCount === 1 ? "s" : ""} review`}
             </button>
           )}
         </div>

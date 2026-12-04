@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type {
   ClassInfo,
   JsonPath,
@@ -6,14 +7,20 @@ import type {
   PropertyInfo,
 } from "../engine";
 import {
+  canRename,
   describeSchema,
   definitionDocumentation,
   fieldDocumentation,
   getAtPath,
   indexClassInstances,
   isPlainObject,
+  ruleReason,
+  unsupportedClassOf,
+  variantNote,
   type DocumentationIndex,
+  type SupportPolicy,
 } from "../engine";
+import MaterialIcon from "./MaterialIcon";
 import PropertyWidget from "./PropertyWidget";
 import ConfirmButton from "./ConfirmButton";
 import AddableList, {
@@ -30,11 +37,17 @@ interface ContextPanelProps {
   schemaRoot: JsonSchemaRoot;
   /** Generated F5 documentation index, loaded once by the app. */
   documentation: DocumentationIndex | undefined;
+  /** Deployment support policy: hard classes leave the pickers, soft ones
+   * are tagged, variant rules become a note (decisions #1/#4). */
+  policy: SupportPolicy;
   onEdit: (path: JsonPath, value: unknown) => void;
   onNavigate: (path: JsonPath) => void;
   onAddChip: (payload: ChipPayload) => void;
   onDeleteNode: (path: JsonPath) => void;
   onClassChange: (path: JsonPath, className: string) => void;
+  /** Rename this node's key; returns an error message or null on success.
+   * Offered for applications and their members (references are rewritten). */
+  onRenameNode: (path: JsonPath, newName: string) => string | null;
 }
 
 export default function ContextPanel({
@@ -44,12 +57,22 @@ export default function ContextPanel({
   memberClasses,
   schemaRoot,
   documentation,
+  policy,
   onEdit,
   onNavigate,
   onAddChip,
   onDeleteNode,
   onClassChange,
+  onRenameNode,
 }: ContextPanelProps) {
+  const [rename, setRename] = useState<{
+    value: string;
+    error: string | null;
+  } | null>(null);
+  // An open rename belongs to the node it was opened on: moving the
+  // selection must not carry its text over to another node.
+  const selectionKey = JSON.stringify(context.path);
+  useEffect(() => setRename(null), [selectionKey]);
   const docNode = getAtPath(doc, context.path);
 
   // Cross-reference options: document objects grouped once, filtered per
@@ -113,8 +136,11 @@ export default function ContextPanel({
 
   const classItems: AddableItem[] = [...memberClasses]
     .sort((a, b) => a.className.localeCompare(b.className))
+    // Hard-blacklisted classes do not appear at all; that is what hard means.
+    .filter((c) => unsupportedClassOf(policy, c.className).rule?.mode !== "hard")
     .map((c) => {
       const docs = definitionDocumentation(documentation, c.definitionName);
+      const support = unsupportedClassOf(policy, c.className);
       return {
         key: c.className,
         label: c.className,
@@ -127,6 +153,10 @@ export default function ContextPanel({
           allowedFields: docs?.allowedFields,
           tmsh: docs?.tmsh,
           schemaReference: docs?.documentation.schemaReference,
+          unsupported: support.rule
+            ? { mode: support.rule.mode, reason: ruleReason(support.rule) }
+            : undefined,
+          unsupportedNote: variantNote(support.variants),
         },
         payload: {
           name: c.className,
@@ -139,8 +169,15 @@ export default function ContextPanel({
 
   // Class choices for the class dropdown: sibling-level member classes, plus
   // the current class if it's something else (e.g. Application itself).
-  const classOptions = memberClasses.map((c) => c.className).sort();
+  const classOptions = memberClasses
+    .map((c) => c.className)
+    .filter(
+      (name) => unsupportedClassOf(policy, name).rule?.mode !== "hard"
+    )
+    .sort();
   if (context.className && !classOptions.includes(context.className)) {
+    // The current class stays listed even when hard-blacklisted — hiding it
+    // would misrepresent the document.
     classOptions.unshift(context.className);
   }
 
@@ -167,6 +204,17 @@ export default function ContextPanel({
             </a>
           )}
         </span>
+        {nodeName !== undefined &&
+          canRename(context.path as (string | number)[], docNode) && (
+            <button
+              className="ctx-rename"
+              title={`Rename ${nodeName} (references to it are rewritten)`}
+              aria-label={`Rename ${nodeName}`}
+              onClick={() => setRename({ value: String(nodeName), error: null })}
+            >
+              <MaterialIcon name="edit" size={16} />
+            </button>
+          )}
         {nodeName !== undefined && (
           <ConfirmButton
             className="ctx-delete"
@@ -174,10 +222,42 @@ export default function ContextPanel({
             armedLabel="delete?"
             onConfirm={() => onDeleteNode(context.path)}
           >
-            🗑
+            <MaterialIcon name="delete" size={16} />
           </ConfirmButton>
         )}
       </div>
+
+      {rename !== null && (
+        <div className="ctx-rename-row">
+          <input
+            autoFocus
+            onFocus={(e) => e.currentTarget.select()}
+            value={rename.value}
+            onChange={(e) => setRename({ value: e.target.value, error: null })}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setRename(null);
+              if (e.key === "Enter") {
+                const err = onRenameNode(context.path, rename.value.trim());
+                if (err) setRename({ ...rename, error: err });
+                else setRename(null);
+              }
+            }}
+            aria-label="New name"
+          />
+          <button
+            className="primary"
+            onClick={() => {
+              const err = onRenameNode(context.path, rename.value.trim());
+              if (err) setRename({ ...rename, error: err });
+              else setRename(null);
+            }}
+          >
+            Rename
+          </button>
+          <button onClick={() => setRename(null)}>Cancel</button>
+          {rename.error && <div className="modal-error">{rename.error}</div>}
+        </div>
+      )}
 
       {!context.schema && (
         <div className="pane-placeholder">

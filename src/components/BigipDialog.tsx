@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { substituteDryRunCertificates } from "../engine";
-import { remembered } from "./bigipSession";
+import { bigipAuthHeaders, remembered, rememberBigip } from "./bigipSession";
 
 interface BigipDialogProps {
   /** Current editor text (the declaration to dry-run). */
@@ -8,6 +8,9 @@ interface BigipDialogProps {
   /** False removes the Apply path entirely; validate/dry-run is untouched.
    * The proxy enforces the same gate server-side. */
   applyEnabled?: boolean;
+  /** Blacklisted objects present in the declaration — listed, never
+   * stripped (resolved decision #3). */
+  unsupportedItems?: { label: string; mode: string; reason: string }[];
   onClose: () => void;
 }
 
@@ -17,23 +20,10 @@ interface StepState {
   detail?: string;
 }
 
-function authHeaders(
-  host: string,
-  username: string,
-  password: string,
-  validateCert: boolean
-): Record<string, string> {
-  return {
-    authorization: `Basic ${btoa(`${username}:${password}`)}`,
-    "x-bigip-target": host.trim(),
-    "x-bigip-validate-cert": validateCert ? "1" : "0",
-    "content-type": "application/json",
-  };
-}
-
 export default function BigipDialog({
   declarationText,
   applyEnabled = true,
+  unsupportedItems = [],
   onClose,
 }: BigipDialogProps) {
   const [host, setHost] = useState(remembered.host);
@@ -66,10 +56,11 @@ export default function BigipDialog({
     lastDryRun.tenant === tenant.trim();
 
   // Keep the in-memory cache current so reopening the dialog restores fields.
-  remembered.host = host;
-  remembered.username = username;
-  remembered.password = password;
-  remembered.validateCert = validateCert;
+  // Effect, not render: changing the device flips the toolbar's Connected
+  // state, which is another component's state.
+  useEffect(() => {
+    rememberBigip({ host, username, password, validateCert });
+  }, [host, username, password, validateCert]);
   remembered.tenant = tenant;
 
   function cancelApply() {
@@ -91,7 +82,7 @@ export default function BigipDialog({
       { label: "Check AS3 API availability", state: "running" },
       { label: applyLabel, state: "pending" },
     ]);
-    const headers = authHeaders(host, username, password, validateCert);
+    const headers = bigipAuthHeaders({ host, username, password, validateCert });
 
     try {
       // Step 1: AS3 availability + version.
@@ -207,6 +198,25 @@ export default function BigipDialog({
           Applying for real belongs in the Ansible workflow; the Apply button
           here is a deliberate exception and asks accordingly.
         </p>
+        {unsupportedItems.length > 0 && (
+          <div className="modal-warnings">
+            <strong>
+              This declaration contains {unsupportedItems.length} item
+              {unsupportedItems.length === 1 ? "" : "s"} flagged by this
+              deployment's support policy — it is submitted as-is, nothing is
+              stripped:
+            </strong>
+            <ul>
+              {unsupportedItems.map((item) => (
+                <li key={item.label}>
+                  {item.label} (
+                  {item.mode === "review" ? "requires review" : item.mode}):{" "}
+                  {item.reason}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <label className="modal-field">
           <span>BIG-IP host/IP</span>
           <input

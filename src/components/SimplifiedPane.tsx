@@ -1,13 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import type { JsonPath, JsonSchema } from "../engine";
 import {
+  canRename,
   decodeBase64Safely,
+  encodeBase64,
   isBase64Wrapper,
   isPlainObject,
   readOnlyReason,
   validateValue,
 } from "../engine";
 import Base64Editor from "./Base64Editor";
+import ConfirmButton from "./ConfirmButton";
+import MaterialIcon from "./MaterialIcon";
 import { revealRelated } from "./revealRelated";
 
 // Indented key-value rendering of the document, without JSON syntax.
@@ -40,6 +44,9 @@ interface SimplifiedPaneProps {
   onEditMany: (edits: [JsonPath, unknown][]) => void;
   /** Append a schema-stubbed object item (e.g. a pool member) and focus it. */
   onAppendObjectItem: (arrayPath: JsonPath, index: number) => void;
+  /** Rename an application or member key (references are rewritten);
+   * returns an error message or null. Offered on double-click of the name. */
+  onRenameNode?: (path: JsonPath, newName: string) => string | null;
   /** Reports what the pointer is over, with its position, for the hover card. */
   onHoverPath: (
     anchor: { path: JsonPath; x: number; y: number } | null
@@ -48,6 +55,13 @@ interface SimplifiedPaneProps {
   relatedKeys: Set<string>;
   /** Find-in-document match paths (with ancestors); null when not searching. */
   searchKeys?: Set<string> | null;
+  /** Deployment blacklist rule for a value, if any (SUPPORT-POLICY-PLAN §5). */
+  unsupportedForValue?: (
+    value: Record<string, unknown>
+  ) => { mode: "hard" | "soft" | "review"; reason?: string } | undefined;
+  /** Paths of hard-blacklisted objects: editing inside is disabled, delete
+   * stays (badge+lock, never hide — resolved decision #1). */
+  lockedKeys?: Set<string>;
 }
 
 // Fold state lives outside the component so it survives switching to the
@@ -297,6 +311,13 @@ interface RowCtx {
   /** False only while a search is active and this node is not on the route
    * to any match. */
   matchesSearch: (path: JsonPath) => boolean;
+  unsupportedRule: (
+    value: Record<string, unknown>
+  ) => { mode: "hard" | "soft" | "review"; reason?: string } | undefined;
+  /** True when the path sits inside a hard-blacklisted object. */
+  isLocked: (path: JsonPath) => boolean;
+  /** Rename handler for application/member keys; absent = not renameable. */
+  renameAt?: (path: JsonPath, newName: string) => string | null;
 }
 
 /** A `{bigip: "/path"}` value names an object that lives on the device or in
@@ -381,7 +402,17 @@ function ValueRow({
 }) {
   const editing = ctx.editingPath && pathsEqual(path, ctx.editingPath);
   const selected = pathsEqual(path, ctx.cursorPath);
-  const b64 = isBase64Wrapper(value);
+  // iRules are Tcl stored base64-encoded. A plain-string iRule (a fresh stub,
+  // or a hand-typed value) gets the same decoded editing surface — and its
+  // commit produces the {base64: …} wrapper, so the document always carries
+  // the encoded form for NetBox and the BIG-IP alike.
+  const isIrule = path[path.length - 1] === "iRule";
+  const b64 = isBase64Wrapper(value) || (isIrule && typeof value === "string");
+  const b64Wrapper: { base64: string } | null = isBase64Wrapper(value)
+    ? value
+    : b64
+      ? { base64: encodeBase64(String(value)) }
+      : null;
   return (
     <div>
       <div
@@ -412,9 +443,9 @@ function ValueRow({
               ctx.startEdit(path, value);
             }}
           >
-            {b64 ? (
+            {b64 && b64Wrapper ? (
               <span className="sv sv-string">
-                {ctx.previewBase64(value as { base64: string })}
+                {ctx.previewBase64(b64Wrapper)}
               </span>
             ) : (
               <ScalarValue value={value} />
@@ -423,12 +454,13 @@ function ValueRow({
         )}
         {!editing && <DeleteBtn path={path} ctx={ctx} title={`Remove ${label}`} />}
       </div>
-      {editing && b64 && (
+      {editing && b64 && b64Wrapper && (
         <Base64Editor
-          wrapper={value as { base64: string }}
+          wrapper={b64Wrapper}
           onCommit={(v) => ctx.commitValue(path, v)}
           onClose={() => ctx.cancelEdit()}
           compact
+          language={isIrule ? "tcl" : undefined}
         />
       )}
     </div>
@@ -536,13 +568,25 @@ function ObjectCard({
   const selected = pathsEqual(path, ctx.cursorPath);
   const collapsed = ctx.isCollapsed(path);
   const entries = Object.entries(value).filter(([k]) => k !== "class");
+  // Double-click rename: applications and their members only (the engine
+  // rewrites references), never array items or locked objects.
+  const renameable =
+    ctx.renameAt !== undefined &&
+    canRename(path as (string | number)[], value) &&
+    !insideImmutable &&
+    !ctx.isLocked(path);
+  const [renaming, setRenaming] = useState<{
+    value: string;
+    error: string | null;
+  } | null>(null);
   // Objects NetBox cannot own read differently, so an edit that can never be
   // pushed is obvious before it is made.
   const immutability = immutabilityOf(value);
   const immutable = Boolean(immutability) || insideImmutable;
+  const unsupported = ctx.unsupportedRule(value);
   return (
     <div
-      className={`obj-card ${variant}${selected ? " selected" : ""}${ctx.isModified(path) ? " modified" : ""}${collapsed ? " collapsed" : ""}${immutable ? " immutable" : ""}${ctx.isRelated(path) ? " related" : ""}${ctx.matchesSearch(path) ? "" : " unmatched"}`}
+      className={`obj-card ${variant}${selected ? " selected" : ""}${ctx.isModified(path) ? " modified" : ""}${collapsed ? " collapsed" : ""}${immutable ? " immutable" : ""}${ctx.isRelated(path) ? " related" : ""}${ctx.matchesSearch(path) ? "" : " unmatched"}${unsupported ? (unsupported.mode === "review" ? " review-item" : " unsupported-item") : ""}`}
     >
       <div
         className="obj-card-head"
@@ -554,7 +598,66 @@ function ObjectCard({
         }}
       >
         <Chevron path={path} ctx={ctx} />
-        <span className="obj-name">{label}</span>
+        {renaming ? (
+          <input
+            className={`obj-rename${renaming.error ? " invalid" : ""}`}
+            autoFocus
+            onFocus={(e) => e.currentTarget.select()}
+            value={renaming.value}
+            title={renaming.error ?? "Enter renames, Escape cancels"}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) =>
+              setRenaming({ value: e.target.value, error: null })
+            }
+            onBlur={() => setRenaming(null)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setRenaming(null);
+              if (e.key === "Enter") {
+                const err = ctx.renameAt!(path, renaming.value.trim());
+                if (err) setRenaming({ ...renaming, error: err });
+                else setRenaming(null);
+              }
+            }}
+          />
+        ) : (
+          <span
+            className="obj-name"
+            title={renameable ? "Double-click to rename" : undefined}
+            onDoubleClick={
+              renameable
+                ? (e) => {
+                    e.stopPropagation();
+                    setRenaming({ value: label, error: null });
+                  }
+                : undefined
+            }
+          >
+            {label}
+          </span>
+        )}
+        {renameable && !renaming && (
+          <button
+            className="obj-rename-trigger"
+            title={`Rename ${label}`}
+            aria-label={`Rename ${label}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              setRenaming({ value: label, error: null });
+            }}
+          >
+            <MaterialIcon name="edit" size={13} />
+          </button>
+        )}
+        {!renaming && (
+          <ConfirmButton
+            className="obj-delete-trigger"
+            title={`Delete ${label}`}
+            armedLabel="delete?"
+            onConfirm={() => ctx.deleteAt(path)}
+          >
+            <MaterialIcon name="delete" size={13} />
+          </ConfirmButton>
+        )}
         {badge && <span className="obj-class">{badge}</span>}
         {immutability && !insideImmutable && (
           <span className="obj-readonly" title={immutability.reason}>
@@ -569,13 +672,26 @@ function ObjectCard({
             edited
           </span>
         )}
+        {unsupported && (
+          <span
+            className={`obj-unsupported${unsupported.mode === "review" ? " review" : ""}`}
+            title={
+              unsupported.reason ??
+              (unsupported.mode === "review"
+                ? "marked as requiring review by this deployment's configuration"
+                : "marked unsupported by this deployment's configuration")
+            }
+          >
+            {unsupported.mode === "review" ? "requires review" : "unsupported"}
+            {unsupported.mode === "hard" ? " · locked" : ""}
+          </span>
+        )}
         {collapsed && entries.length > 0 && (
           <span className="fold-summary">
             {entries.length} propert{entries.length === 1 ? "y" : "ies"}
           </span>
         )}
         <span className="obj-spacer" />
-        <DeleteBtn path={path} ctx={ctx} title={`Remove ${label}`} />
       </div>
       {!collapsed && (
         <div className="obj-card-body">
@@ -714,9 +830,12 @@ export default function SimplifiedPane({
   onEditValue,
   onEditMany,
   onAppendObjectItem,
+  onRenameNode,
   onHoverPath,
   relatedKeys,
   searchKeys = null,
+  unsupportedForValue,
+  lockedKeys,
 }: SimplifiedPaneProps) {
   const [editingPath, setEditingPath] = useState<JsonPath | null>(null);
   const [foldTick, setFoldTick] = useState(0);
@@ -779,6 +898,13 @@ export default function SimplifiedPane({
     isRelated: (path) => relatedKeys.has(pathKey(path)),
     matchesSearch: (path) =>
       searchKeys === null || searchKeys.has(pathKey(path)),
+    unsupportedRule: (value) => unsupportedForValue?.(value),
+    isLocked: (path) => {
+      if (!lockedKeys || lockedKeys.size === 0) return false;
+      for (let i = 1; i <= path.length; i++)
+        if (lockedKeys.has(pathKey(path.slice(0, i)))) return true;
+      return false;
+    },
     cursorPath,
     isCollapsed,
     toggleCollapse,
@@ -790,6 +916,9 @@ export default function SimplifiedPane({
       // reference highlighting all follow the cursor, and clicking a value is
       // the obvious way to ask "what is this, and what does it point at?".
       onSelect(path);
+      // Inside a hard-blacklisted object, selection still works but the
+      // editor does not open — badge+lock, delete allowed, never hidden.
+      if (ctx.isLocked(path)) return;
       setEditingPath(path);
     },
     deleteAt: (path) => onEditValue(path, undefined),
@@ -801,6 +930,7 @@ export default function SimplifiedPane({
     },
     appendObjectItem: (arrayPath, length) =>
       onAppendObjectItem(arrayPath, length),
+    renameAt: onRenameNode,
     previewBase64: (wrapper) => {
       const d = decodeBase64Safely(wrapper.base64);
       const firstLine = d.text.split("\n")[0] ?? "";

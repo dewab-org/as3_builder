@@ -7,7 +7,7 @@ and **BIG-IP dry-run/apply** support.
 Everything runs in the browser plus a small dev-server proxy — there is no
 backend service.
 
-```
+```text
 ┌────────────────────────────────────────────────────────────────────┐
 │ Schema ▾  Template ▾   Load from NetBox…  Push to NetBox…          │
 │                        Validate on BIG-IP…  Open  Save  ☾          │
@@ -33,17 +33,23 @@ npm run build      # production build in dist/
 `npm install` points git at `.githooks/`, which installs a **pre-commit hook**
 that scans staged content for credentials (`scripts/check-secrets.mjs`, plus
 `gitleaks protect --staged` when gitleaks is installed), runs `trivy fs` for
-dependency CVEs, runs `trivy config` when the Dockerfile changed, and — when
-TypeScript or JavaScript is staged — runs eslint, `tsc -b`, and the test suite.
-Lint warnings print but don't block; errors do. Enable it by hand with
-`git config core.hooksPath .githooks`, bypass one commit with
-`git commit --no-verify`.
+dependency CVEs, runs `trivy config` when the Dockerfile changed, delegates
+per-file-type linting to the **pre-commit framework**
+(`.pre-commit-config.yaml`: eslint, hadolint for Dockerfiles, yamllint,
+markdownlint, shellcheck, `docker compose config` validation, actionlint — run
+everything by hand with `pre-commit run --all-files`), and — when TypeScript
+or JavaScript is staged — runs `tsc -b` and the test suite. Enable it by hand
+with `git config core.hooksPath .githooks`, bypass one commit with
+`git commit --no-verify`. `brew install pre-commit` if the linter step reports
+itself missing.
 
 The trivy steps gate on CRITICAL/HIGH with a fix available, and are skipped
 (with a note) when trivy isn't installed. Image scanning needs a full `docker
 build`, so it stays out of the commit path: run `npm run scan:image` for it, or
 set `AS3B_SCAN_IMAGE=1` to have the hook do it too. `npm run scan` runs the two
-fast scans by hand.
+fast scans by hand. `trivy config` reads the whole tree, the Helm chart
+included; `.trivyignore` lists the two chart findings accepted on purpose (the
+`latest` tag and the GHCR registry), each with its reason.
 
 The ephemeral NetBox container's `admin`/`admin` is allowlisted in the secret
 scan, as are documentation placeholders; test fixtures and generated schema
@@ -53,7 +59,7 @@ artifacts under `src/schemas/` are skipped.
 
 Copy `.env.example` to `.env` and fill in whatever you use often:
 
-```
+```bash
 BIGIP_HOSTNAME=      BIGIP_USERNAME=      BIGIP_PASSWORD=      BIGIP_VALIDATE_CERTS=
 NETBOX_URL=          NETBOX_TOKEN=                             NETBOX_VALIDATE_CERTS=
                      NETBOX_USERNAME=     NETBOX_PASSWORD=
@@ -82,8 +88,19 @@ exposes them, since a local `.env` is the whole point. `.env` is gitignored.
 `as3b-config.json` (path via `AS3B_CONFIG` or `--config`; see
 `as3b-config.example.json`) sets per-deployment policy: `features.netbox`
 and `features.bigipApply` gates, plus an `unsupported` class blacklist with
-hard/soft modes (UI enforcement of the blacklist ships separately — see
-`SUPPORT-POLICY-PLAN.md`).
+hard/soft/review modes. **Soft** items stay usable but carry an
+`unsupported` badge (danger palette) wherever they appear — cards, tree,
+picker — with the rule's reason as tooltip, and adding a soft-blacklisted
+class asks once. **Review** items are supported but each use needs a human
+look: same behaviour as soft, badged `requires review` in the warning
+palette instead, and the add prompt is worded accordingly. **Hard** classes
+vanish from the pickers entirely; already-present hard items are badged
+`unsupported · locked` with editing disabled and delete still available
+(never hidden — hiding drops them silently on the next round-trip). Variant rules (`when`) note themselves on the class's picker row
+and flag the object the moment the property matches. Every match is listed
+in the issues bar (click-to-jump), counted in the status bar, and enumerated
+in the BIG-IP dialog before a dry-run or apply — payloads are never silently
+stripped.
 
 Gating is enforced in the server, not just the UI: with NetBox off the
 NetBox proxy answers 403, and with apply off the BIG-IP proxy refuses any
@@ -103,8 +120,12 @@ equivalent proxy in front.
 ## Docker
 
 ```bash
-docker compose up --build       # http://127.0.0.1:8088
+docker compose pull && docker compose up -d   # http://127.0.0.1:8088
 ```
+
+The deployment compose runs the **published image**
+(`ghcr.io/dewab-org/as3_builder:latest`); `pull` picks up new releases. To run
+a build of your local checkout instead, use `docker-compose.testing.yml`.
 
 Compose reads the same `.env` and sets `AS3B_EXPOSE_CREDENTIALS=1`, so the
 container prefills exactly like the dev server.
@@ -200,6 +221,11 @@ pinned base digest has aged and wants refreshing.
   to edit in place (schema-appropriate widget, popover for long text),
   Enter in a list commits and starts the next item, `+ add member`-style
   rows append schema-stubbed objects.
+- **iRules edit as Tcl**: the `iRule` value opens a multi-line editor with
+  Tcl syntax highlighting (Monaco, loaded on demand); the document keeps the
+  `{"base64": …}` form at all times — encoding happens automatically on save,
+  so NetBox pushes and BIG-IP submissions always carry base64. A plain-string
+  iRule gets the same surface and becomes the wrapper on first save.
 - **Class changes** populate missing required properties and list
   now-invalid leftovers with one-click removal. **Modified objects** (vs the
   loaded baseline) highlight amber in the tree and editor margin.
@@ -235,6 +261,18 @@ plugin 0.7.0).
   opens the dialog prefilled, auto-loads the app, and jumps to the object.
   Credentials never ride in URLs.
 
+- **Policy order** (plugin 0.9.0 R7) — a virtual server's policies arrive
+  in evaluation order and render in it: the rules of a merged endpoint
+  policy, and the `iRules` list. A load warns when NetBox has no order on
+  record for either (the policies then read by name). On push the complete
+  policy list is written in order — reordering `iRules` is a write of its
+  own, and a relink no longer moves or drops the policies the declaration
+  does not point at (a persistence iRule, the members of a merged policy).
+  The order of the policies behind a merged endpoint policy is set in
+  NetBox, on the virtual server's "Change order" page. Against a plugin
+  that does not report `policy_attachments`, a change of order alone is
+  noted rather than pushed.
+
 Write-back requires loading through this tool in the same session (the
 manifest is in-memory only). See `NETBOX-WRITEBACK-PLAN.md` for the design
 and current limits (snat pools, policies, cipher groups, protocol profiles,
@@ -267,7 +305,6 @@ Two caveats. NetBox write-back does not apply to a document loaded this way
 must have AS3 installed with something deployed through it; a device where
 AS3 has never run has nothing to list. Credentials are shared with the
 Validate/Apply dialog and prefill from `.env` like everything else.
-
 
 ## BIG-IP object catalogue
 
@@ -334,7 +371,7 @@ checks and how to bypass it when you must.
 ## Repository documents
 
 | File | Purpose |
-|---|---|
+| --- | --- |
 | `PLAN.md` | Original build specification (phases 1–5, engine contracts) |
 | `NETBOX-WRITEBACK-PLAN.md` | Write-back design (manifest, ChangeSet, phases W1–W4 — all implemented) |
 | `NETBOX-DEEPLINK-PLAN.md` | NetBox→builder deep-link contract + future plugin callout |
