@@ -64,8 +64,25 @@ export interface ManifestEntry {
     policies: string[];
     protocol_profiles: string[];
   };
+  /** Virtual-server entries: every attached policy as loaded, in evaluation
+   * order (plugin 0.9.0 R7) — including the ones no per-service pointer
+   * names (persistence iRules, the members of a merged endpoint policy). A
+   * relink writes this whole list back, so nothing drops out of it and
+   * nothing moves that the declaration did not move. */
+  policyOrder?: PolicySlot[];
   /** The application-level entry (label/extras map to the app object). */
   isApplication?: boolean;
+}
+
+/** One attached policy of a virtual server, at its place in the order. */
+export interface PolicySlot {
+  /** AS3 key (the sanitized NetBox name). */
+  key: string;
+  id: number;
+  /** How the declaration reaches it: `standard` through policyEndpoint,
+   * `irule` through the iRules list, `persistence` through a Persist
+   * profile; `other` is a policy type the renderer does not render. */
+  role: "standard" | "irule" | "persistence" | "other";
 }
 
 /** Granular write operations beyond a scalar PATCH (W2/W4). */
@@ -101,8 +118,13 @@ export type WriteOp =
       /** Which many-to-many field on the virtual server to set. */
       field: "policies" | "protocol_profiles";
       /** Target objects as AS3 keys (resolved via the manifest first, then by
-       * NetBox name — these can be estate objects outside the declaration). */
+       * NetBox name — these can be estate objects outside the declaration).
+       * For `policies` this is the complete attachment list in evaluation
+       * order: NetBox stores a written list in the order given (R7). */
       targetKeys: string[];
+      /** NetBox ids of already-attached targets that have no manifest entry
+       * of their own (the members of a merged endpoint policy), by key. */
+      knownIds?: Record<string, number>;
       label: string;
     }
   | {
@@ -123,6 +145,11 @@ export interface AppManifest {
    * app's single placement cluster. null/absent = ambiguous — creates are
    * refused with a note rather than guessed. */
   createClusterId?: number | null;
+  /** Whether this NetBox stores the order of a virtual server's policies
+   * (plugin 0.9.0 R7), seen as `policy_attachments` on the loaded virtual
+   * servers. Without it a change of order alone cannot be stored, so it is
+   * noted instead of pushed. */
+  policyOrderStored?: boolean;
   entries: ManifestEntry[];
   /** Rendered objects WITHOUT a writable manifest entry (Service_Address,
    * Certificate, cipher objects, …): key → snapshot as rendered. Used to
@@ -164,7 +191,8 @@ export interface CreateObject {
   /** Pool creates: monitor references by AS3 key (M2M). */
   monitorRefs?: string[];
   /** Service creates: linked policies by AS3 key (M2M) — policyEndpoint,
-   * iRules, and the policies behind Persist pointers. Resolved via the
+   * iRules, and the policies behind Persist pointers, in that order, which
+   * NetBox stores as the evaluation order (R7). Resolved via the
    * changeset's own creates first, then by NetBox name (estate objects). */
   policyKeys?: string[];
   /** Service creates: linked TCP/HTTP protocol profiles by AS3 key (M2M),
@@ -835,6 +863,19 @@ export function buildManifest(
           )
         ),
       };
+      entry.policyOrder = (
+        (netboxObj.policies as Dict[] | undefined) ?? []
+      ).map((p) => ({
+        key: sanitizeKey(String(p.name)),
+        id: Number(p.id),
+        role: isPersistencePolicy(p)
+          ? "persistence"
+          : p.policy_type === "irule"
+            ? "irule"
+            : p.policy_type === "standard"
+              ? "standard"
+              : "other",
+      }));
     }
     entries.push(entry);
   }
@@ -955,10 +996,63 @@ export function buildManifest(
     appId: Number(app.id),
     appKey,
     createClusterId,
+    policyOrderStored: ((app.virtual_servers as Dict[] | undefined) ?? []).some(
+      (vs) => Array.isArray(vs.policy_attachments)
+    ),
     entries,
     artifacts,
     extraKeys,
   };
+}
+
+// ---- policy order (plugin 0.9.0 R7) ----------------------------------------
+
+/**
+ * The complete policy list to write for a virtual server, in evaluation
+ * order, from the list as loaded and what the service now points at.
+ *
+ * A declaration states only part of the order: the iRules list is ordered,
+ * policyEndpoint is one pointer, and nothing places the two relative to each
+ * other or to a persistence iRule. So the loaded list is the frame and only
+ * what the declaration states moves within it:
+ * - iRule places are refilled, in list order, from `iRuleKeys`; a place left
+ *   over is dropped, and extra iRules follow the last iRule place (or go to
+ *   the end when there was none);
+ * - `endpoint` — a key — takes the first standard place and the other
+ *   standard places go; with no standard place it goes to the front. `null`
+ *   detaches the standard policies; `"keep"` leaves them as loaded (the
+ *   service still points at their merged view);
+ * - everything else stays where it is.
+ */
+export function desiredPolicyOrder(
+  loaded: PolicySlot[],
+  endpoint: string | null | "keep",
+  iRuleKeys: string[]
+): string[] {
+  const out: string[] = [];
+  const queue = [...iRuleKeys];
+  let endpointPlaced = false;
+  let afterLastIRule = -1;
+  for (const slot of loaded) {
+    if (slot.role === "irule") {
+      const next = queue.shift();
+      if (next === undefined) continue;
+      out.push(next);
+      afterLastIRule = out.length;
+    } else if (slot.role === "standard") {
+      if (endpoint === "keep") out.push(slot.key);
+      else if (endpoint !== null && !endpointPlaced) {
+        out.push(endpoint);
+        endpointPlaced = true;
+      }
+    } else {
+      out.push(slot.key);
+    }
+  }
+  out.splice(afterLastIRule >= 0 ? afterLastIRule : out.length, 0, ...queue);
+  if (endpoint !== null && endpoint !== "keep" && !endpointPlaced)
+    out.unshift(endpoint);
+  return [...new Set(out)];
 }
 
 // ---- create specs (W3) -----------------------------------------------------
@@ -1469,43 +1563,108 @@ export function computeUpdates(
         return { keys, unresolved };
       };
 
-      const iRules = Array.isArray(current.iRules) ? current.iRules : [];
-      const linkSets: [
-        "policies" | "protocol_profiles",
-        unknown[],
-        string,
-      ][] = [
-        ["policies", [current.policyEndpoint, ...iRules], "policyEndpoint/iRules"],
-        [
-          "protocol_profiles",
-          [current.profileTCP, current.profileHTTP],
-          "profileTCP/profileHTTP",
-        ],
-      ];
-
-      for (const [field, values, as3Props] of linkSets) {
-        const { keys, unresolved } = gather(values);
+      const linkLabel = (field: string, keys: string[]) =>
+        keys.length === 0
+          ? `detach all ${field.replace("_", " ")}`
+          : `link ${field.replace("_", " ")} to ${keys
+              .map((k) => `"${k}"`)
+              .join(", ")}`;
+      const sameSet = (a: string[], b: string[]) =>
+        a.length === b.length &&
+        [...a].sort().join("\u0000") === [...b].sort().join("\u0000");
+      const noteUnresolved = (unresolved: unknown[], as3Props: string) => {
         for (const u of unresolved)
           notes.push(
             `"${entry.as3Key}": ${as3Props} points at ${JSON.stringify(u)}, which is not a NetBox object of its own — the link was not changed`
           );
-        // Order is NetBox's to decide; compare as sets.
-        const same =
-          keys.length === entry.linkNames[field].length &&
-          [...keys].sort().join("\u0000") ===
-            [...entry.linkNames[field]].sort().join("\u0000");
-        if (!same && unresolved.length === 0) {
+      };
+
+      // Protocol profiles have no order: compare as sets.
+      {
+        const { keys, unresolved } = gather([
+          current.profileTCP,
+          current.profileHTTP,
+        ]);
+        noteUnresolved(unresolved, "profileTCP/profileHTTP");
+        if (
+          unresolved.length === 0 &&
+          !sameSet(keys, entry.linkNames.protocol_profiles)
+        ) {
           ops.push({
             op: "vs-links",
-            field,
+            field: "protocol_profiles",
             targetKeys: keys,
-            label:
-              keys.length === 0
-                ? `detach all ${field.replace("_", " ")}`
-                : `link ${field.replace("_", " ")} to ${keys
-                    .map((k) => `"${k}"`)
-                    .join(", ")}`,
+            label: linkLabel("protocol_profiles", keys),
           });
+        }
+      }
+
+      // Policies have an order, and NetBox stores a written list in the order
+      // given (R7). The list written is always the complete one — persistence
+      // iRules and the members of a merged policy included — in the loaded
+      // order with only the declaration's own moves applied.
+      {
+        const iRules = Array.isArray(current.iRules) ? current.iRules : [];
+        const loaded: PolicySlot[] =
+          entry.policyOrder ??
+          entry.linkNames.policies.map((key) => ({
+            key,
+            id: 0,
+            role: "other" as const,
+          }));
+        // A service still pointing at the merged view of several standard
+        // policies keeps them as loaded; the view is not a NetBox row.
+        const mergedView =
+          current.policyEndpoint !== undefined &&
+          loaded.filter((slot) => slot.role === "standard").length > 1 &&
+          valueEq(
+            current.policyEndpoint,
+            (entry.as3Snapshot as Dict).policyEndpoint
+          );
+        const endpoint = mergedView
+          ? { keys: [], unresolved: [] }
+          : gather([current.policyEndpoint]);
+        const rules = gather(iRules);
+        const unresolved = [...endpoint.unresolved, ...rules.unresolved];
+        noteUnresolved(unresolved, "policyEndpoint/iRules");
+
+        if (unresolved.length === 0) {
+          const loadedKeys = loaded.map((slot) => slot.key);
+          const desired = entry.policyOrder
+            ? desiredPolicyOrder(
+                loaded,
+                mergedView ? "keep" : (endpoint.keys[0] ?? null),
+                rules.keys
+              )
+            : [...endpoint.keys, ...rules.keys];
+          const reordered =
+            sameSet(desired, loadedKeys) &&
+            desired.join("\u0000") !== loadedKeys.join("\u0000");
+          if (reordered && !manifest.policyOrderStored) {
+            notes.push(
+              `"${entry.as3Key}": its policies are in a different order, but this NetBox did not report a stored policy order (netbox-load-balancer before 0.9.0, or policy_attachments could not be read) — the order was not pushed.`
+            );
+          } else if (reordered || !sameSet(desired, loadedKeys)) {
+            const knownIds = Object.fromEntries(
+              loaded
+                .filter(
+                  (slot) =>
+                    slot.id > 0 &&
+                    desired.includes(slot.key) &&
+                    !knownKeys.has(slot.key)
+                )
+                .map((slot) => [slot.key, slot.id])
+            );
+            ops.push({
+              op: "vs-links",
+              field: "policies",
+              targetKeys: desired,
+              ...(Object.keys(knownIds).length > 0 ? { knownIds } : {}),
+              label: reordered
+                ? `reorder policies: ${desired.map((k) => `"${k}"`).join(", ")}`
+                : linkLabel("policies", desired),
+            });
+          }
         }
       }
     }
@@ -1630,7 +1789,7 @@ export function computeUpdates(
       ) {
         notes.push(
           value.class === "Endpoint_Policy"
-            ? `"${key}" was edited but is a merged view of several NetBox policies on one virtual server — there is no single object to write it back to. Edit the individual policies in NetBox.`
+            ? `"${key}" was edited but is a merged view of several NetBox policies on one virtual server — there is no single object to write it back to. Edit the individual policies in NetBox; the order their rules are merged in is the virtual server's policy order, set on its "Change order" page.`
             : value.class === "Certificate"
               ? CERTIFICATE_NOTE(key, "was edited")
               : `"${key}" (${value.class}) was edited but is derived data with no NetBox object of its own — not pushable.`

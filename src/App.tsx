@@ -440,7 +440,11 @@ export default function App() {
       changeSet.creates.length +
       changeSet.deletes.length;
     return { writes, notes: changeSet.notes.length };
-  }, [lastGoodDoc, policy.netbox]);
+    // baselineText: the manifest is session state, not React state. A push
+    // replaces it and reloads the document, and the reloaded text is usually
+    // the text just pushed — only the baseline changes, so count again on it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastGoodDoc, policy.netbox, baselineText]);
 
   // Both ends of the reference under the cursor: what it points at, and what
   // points at it. The tree and the simplified view highlight the same set.

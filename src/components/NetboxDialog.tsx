@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 import {
   APPLICATION_LIST_QUERY,
-  applicationGraphQuery,
   buildManifest,
   renderNetboxApp,
 } from "../engine";
 import { fuzzyRank } from "./fuzzy";
 import {
+  fetchApplicationGraph,
   invalidateNetboxAuth,
   netboxGraphql,
   netboxSession,
@@ -75,10 +75,7 @@ export default function NetboxDialog({
     setError(undefined);
     setWarnings([]);
     try {
-      const data = await netboxGraphql<{
-        application_list: Record<string, unknown>[];
-      }>(applicationGraphQuery(id));
-      const app = data.application_list[0];
+      const app = await fetchApplicationGraph(id);
       if (!app) throw new Error("Application not found in NetBox");
       const { declaration, warnings } = renderNetboxApp(app);
       const manifest = buildManifest(app, declaration);

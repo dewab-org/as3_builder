@@ -234,6 +234,10 @@ export function renameInManifest(
         );
       }
     }
+    if (entry.policyOrder)
+      entry.policyOrder = entry.policyOrder.map((slot) =>
+        slot.key === oldKey ? { ...slot, key: newKey } : slot
+      );
     if (entry.monitorKeys)
       entry.monitorKeys = entry.monitorKeys.map((n) =>
         n === oldKey ? newKey : n
